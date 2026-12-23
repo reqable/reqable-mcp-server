@@ -29,4 +29,9 @@ class StdioApplication extends Application {
     _commandSocket.reconnectIfNeeded();
   }
 
+  @override
+  void onClose(McpServer server) {
+    _commandSocket.close();
+  }
+
 }

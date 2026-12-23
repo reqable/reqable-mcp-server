@@ -54,15 +54,16 @@ abstract class Application {
     server.server.oninitialized = () {
       onInitialized(server);
     };
-    server.server.onclose = () {
-      onClose(server);
-    };
     final ReqableApiClient apiClient = ReqableApiClient(
       host: config.host,
       port: config.port,
       token: config.token,
       aliveListener: () => onAlive(server),
     );
+    server.server.onclose = () {
+      apiClient.close();
+      onClose(server);
+    };
     // Register tools here.
     registerTabTools(server, apiClient);
     registerCaptureLiveTools(server, apiClient, config.scope);

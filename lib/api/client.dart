@@ -32,6 +32,10 @@ class ReqableApiClient {
     );
   }
 
+  void close() {
+    _httpClient.close(force: true);
+  }
+
   Future<String> sendGetRequest(Request request) {
     return _send('GET', request);
 

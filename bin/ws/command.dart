@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -9,9 +10,12 @@ class CommandWebSocket {
 
   final String host;
   final int port;
+  final HttpClient _client = HttpClient();
 
   int _reconnectAttempts = 0;
-  int _connectionId = 0;
+  bool _connecting = false;
+  bool _closed = false;
+  Timer? _reconnectTimer;
   WebSocket? _socket;
   Implementation? _implementation;
 
@@ -30,17 +34,35 @@ class CommandWebSocket {
 
   void reconnectIfNeeded() {
     _reconnectAttempts = 0;
-    if (_socket != null) {
-      return;
-    }
     _connect();
   }
 
+  void close() {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    _reconnectTimer?.cancel();
+    _client.close(force: true);
+    _socket?.close();
+    _socket = null;
+  }
+
   void _connect() {
-    _connectionId++;
+    if (_closed || _connecting || _socket != null) {
+      return;
+    }
+    _reconnectTimer?.cancel();
+    _connecting = true;
     WebSocket.connect(
       'ws://$host:$port/mcp/command',
+      customClient: _client,
     ).then((WebSocket socket) {
+      _connecting = false;
+      if (_closed) {
+        socket.close();
+        return;
+      }
       _reconnectAttempts = 0;
       _socket = socket;
       socket.pingInterval = const Duration(seconds: 60);
@@ -53,12 +75,10 @@ class CommandWebSocket {
           }
         },
         onDone: () {
-          _socket = null;
-          _reconnect();
+          _onDisconnected(socket);
         },
         onError: (error) {
-          _socket = null;
-          _reconnect();
+          _onDisconnected(socket);
         },
       );
       final Implementation? implementation = _implementation;
@@ -66,19 +86,26 @@ class CommandWebSocket {
         _sendClientConnectMessage(implementation);
       }
     }).catchError((error) {
+      _connecting = false;
       _reconnect();
     });
   }
 
+  void _onDisconnected(WebSocket socket) {
+    if (!identical(_socket, socket)) {
+      return;
+    }
+    _socket = null;
+    _reconnect();
+  }
+
   void _reconnect() {
+    if (_closed) {
+      return;
+    }
     _reconnectAttempts++;
-    final int connectionId = _connectionId;
-    // Reconnect after a delay
-    Future.delayed(Duration(seconds: min(30 * _reconnectAttempts, 300)), () {
-      if (connectionId != _connectionId) {
-        // Drop the cancelled task
-        return;
-      }
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(Duration(seconds: min(30 * _reconnectAttempts, 300)), () {
       _connect();
     });
   }

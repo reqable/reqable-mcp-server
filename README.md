@@ -106,6 +106,7 @@ Reqable MCP provides more than one hundred MCP tools. They are grouped by capabi
 | `collection_folder_create` | Create a folder in a collection. | ✅ |
 | `collection_folder_update` | Update collection folder properties. | ❌ |
 | `collection_folder_delete` | Delete a collection folder. | ❌ |
+| `collection_api_search` | Search saved collection APIs by name, full URL, or method (bounded results). | ✅ |
 | `collection_api_get` | Get a specific HTTP or WebSocket API in a collection. | ✅ |
 | `collection_api_create` | Create a new API in a collection from cURL. | ✅ |
 | `collection_api_add` | Add an existing HTTP or WebSocket API into a collection. | ✅ |

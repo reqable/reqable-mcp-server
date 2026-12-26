@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:mcp_dart/mcp_dart.dart';
 import 'package:reqable_mcp_server/api/client.dart';
 import 'package:reqable_mcp_server/tools/rest/base.dart';
@@ -75,6 +77,49 @@ void registerCollectionTools(McpServer server, ReqableApiClient client, McpToolS
 			);
 		},
 	);
+  server.registerTool(
+    'collection_api_search',
+    title: 'Search Collection APIs',
+    description:
+        'Search saved Reqable collection APIs by name, URL, or method.',
+    annotations: ToolAnnotations(
+      readOnlyHint: true,
+    ),
+    inputSchema: const ToolInputSchema(
+      description:
+          'Provide a search query and optionally limit the search to one collection.',
+      properties: {
+        'query': JsonString(
+          title: 'Search Query',
+          description:
+              'Case-insensitive text to find in an API name, URL, or method.',
+        ),
+        'collectionId': _kCollectionIdScheme,
+      },
+      required: ['query'],
+    ),
+    outputSchema: _kCollectionApiSearchSchema,
+    callback: (args, extra) {
+      final CallToolResult? queryValidationError =
+          validateRequiredStringArgument(
+        args,
+        key: 'query',
+      );
+      if (queryValidationError != null) {
+        return queryValidationError;
+      }
+      if (args.containsKey('collectionId')) {
+        final CallToolResult? collectionIdValidationError =
+            validateRequiredStringArgument(args, key: 'collectionId');
+        if (collectionIdValidationError != null) {
+          return collectionIdValidationError;
+        }
+      }
+      return buildContentResult(
+        apiCall: () => service.searchApis(args),
+      );
+    },
+  );
 	server.registerTool(
 		'collection_get',
 		title: 'Get Collection Properties',
@@ -643,6 +688,210 @@ class _RestCollectionService {
 		);
 	}
 
+  Future<String> searchApis(Map<String, dynamic> args) async {
+    final String query = (args['query'] as String).toLowerCase();
+    final String? requestedCollectionId = args['collectionId'] as String?;
+    final dynamic decoded = jsonDecode(await getStructure());
+    final List<dynamic> roots = _structureItems(decoded);
+    final _CollectionSearchState state = _CollectionSearchState();
+
+    for (final dynamic root in roots) {
+      if (root is! Map) {
+        continue;
+      }
+      if (!state.budget.take()) {
+        state.truncated = true;
+        break;
+      }
+      final String? collectionId = _stringValue(root['id']);
+      if (collectionId == null ||
+          (requestedCollectionId != null &&
+              collectionId != requestedCollectionId)) {
+        continue;
+      }
+      await _searchNode(
+        root,
+        collectionId: collectionId,
+        path: <String>[_stringValue(root['name']) ?? collectionId],
+        query: query,
+        state: state,
+      );
+      if (state.truncated) {
+        break;
+      }
+    }
+    return jsonEncode(<String, dynamic>{
+      'items': state.matches,
+      'truncated': state.truncated,
+    });
+  }
+
+  static const int _kCollectionApiSearchLimit = 50;
+  static const int _kCollectionSearchRequestBudget = 200;
+
+  Future<void> _searchNode(
+    Map node, {
+    required String collectionId,
+    required List<String> path,
+    required String query,
+    required _CollectionSearchState state,
+  }) async {
+    if (state.truncated) {
+      return;
+    }
+    final String? type = _stringValue(node['type']);
+    final String? id = _stringValue(node['id']);
+    if ((type == 'api' || type == 'websocket') && id != null) {
+      if (!state.budget.take()) {
+        state.truncated = true;
+        return;
+      }
+      final Map<String, dynamic>? api = await _getSearchApi(
+        collectionId: collectionId,
+        id: id,
+      );
+      final String name =
+          _stringValue(api?['name']) ?? _stringValue(node['name']) ?? id;
+      final String? url = _searchUrl(api?['url']);
+      final String? method =
+          _searchMethod(api?['method']) ?? _stringValue(node['method']);
+      final String searchable = <String>[
+        name,
+        if (url != null) url,
+        if (method != null) method,
+      ].join(' ').toLowerCase();
+      if (searchable.contains(query)) {
+        final Map<String, dynamic> result = <String, dynamic>{
+          'path': path.join('/'),
+          'id': id,
+          'name': name,
+          'url': url ?? '',
+        };
+        if (method != null) {
+          result['method'] = method;
+        }
+        state.matches.add(result);
+        if (state.matches.length >= _kCollectionApiSearchLimit) {
+          state.truncated = true;
+        }
+      }
+      return;
+    }
+    if (type != 'collection' && type != 'folder') {
+      return;
+    }
+    final dynamic children = node['items'] ?? node['children'];
+    if (children is! List) {
+      return;
+    }
+    for (final dynamic child in children) {
+      if (child is! Map) {
+        continue;
+      }
+      if (!state.budget.take()) {
+        state.truncated = true;
+        return;
+      }
+      final String childType = _stringValue(child['type']) ?? '';
+      final List<String> childPath = childType == 'folder'
+          ? <String>[...path, _stringValue(child['name']) ?? '']
+          : path;
+      await _searchNode(
+        child,
+        collectionId: collectionId,
+        path: childPath,
+        query: query,
+        state: state,
+      );
+      if (state.truncated) {
+        return;
+      }
+    }
+  }
+
+  Future<Map<String, dynamic>?> _getSearchApi({
+    required String collectionId,
+    required String id,
+  }) async {
+    final dynamic decoded = jsonDecode(await getApi(<String, dynamic>{
+      'collectionId': collectionId,
+      'id': id,
+    }));
+    if (decoded is Map && decoded['api'] is Map) {
+      return Map<String, dynamic>.from(decoded['api'] as Map);
+    }
+    if (decoded is Map) {
+      return Map<String, dynamic>.from(decoded);
+    }
+    return null;
+  }
+
+  static List<dynamic> _structureItems(dynamic decoded) {
+    if (decoded is List) {
+      return decoded;
+    }
+    if (decoded is Map && decoded['items'] is List) {
+      return decoded['items'] as List<dynamic>;
+    }
+    return const <dynamic>[];
+  }
+
+  static String? _stringValue(dynamic value) {
+    return value is String && value.isNotEmpty ? value : null;
+  }
+
+  static String? _searchUrl(dynamic value) {
+    if (value is String) {
+      return value;
+    }
+    if (value is Map) {
+      final String? base = _stringValue(value['base']);
+      if (base == null) {
+        return null;
+      }
+      final dynamic query = value['query'];
+      final List<String> queryParts = <String>[];
+      if (query is List) {
+        for (final dynamic entry in query) {
+          if (entry is! Map || entry['disabled'] == true) {
+            continue;
+          }
+          final String? key = _stringValue(entry['key']);
+          final String? entryValue = _stringValue(entry['value']);
+          if (key != null) {
+            queryParts.add(
+              entryValue == null ? key : '$key=$entryValue',
+            );
+          }
+        }
+      }
+      final StringBuffer url = StringBuffer(base);
+      if (queryParts.isNotEmpty) {
+        url
+          ..write(base.contains('?') ? '&' : '?')
+          ..write(queryParts.join('&'));
+      }
+      final String? fragment = _stringValue(value['fragment']);
+      if (fragment != null) {
+        url
+          ..write('#')
+          ..write(fragment);
+      }
+      return url.toString();
+    }
+    return null;
+  }
+
+  static String? _searchMethod(dynamic value) {
+    if (value is String) {
+      return value;
+    }
+    if (value is Map) {
+      return _stringValue(value['name']);
+    }
+    return null;
+  }
+
 	Future<String> getCollection(Map<String, dynamic> args) {
 		return client.sendPostRequest(
 			JsonRequest(route: '/collection/get', jsonMap: args),
@@ -731,6 +980,28 @@ class _RestCollectionService {
 
 }
 
+class _CollectionSearchState {
+  final _CollectionSearchBudget budget = _CollectionSearchBudget(
+    _RestCollectionService._kCollectionSearchRequestBudget,
+  );
+  final List<Map<String, dynamic>> matches = <Map<String, dynamic>>[];
+  bool truncated = false;
+}
+
+class _CollectionSearchBudget {
+  int remaining;
+
+  _CollectionSearchBudget(this.remaining);
+
+  bool take() {
+    if (remaining == 0) {
+      return false;
+    }
+    remaining--;
+    return true;
+  }
+}
+
 const JsonString _kCollectionIdScheme = JsonString(
   title: 'Collection ID',
   description: 'The Reqable unique collection identifier.',
@@ -773,6 +1044,48 @@ const JsonObject _kCollectionStructureNodeSchema = JsonObject(
 	},
 	required: ['id', 'name', 'type'],
 	additionalProperties: true,
+);
+
+const JsonObject _kCollectionApiSearchResultSchema = JsonObject(
+  title: 'Collection API Search Result',
+  description:
+      'A bounded collection API search result containing request metadata only.',
+  properties: {
+    'path': JsonString(
+      title: 'Collection Path',
+      description: 'The collection and folder path containing the API.',
+    ),
+    'id': _kApiIdScheme,
+    'name': JsonString(
+      title: 'API Name',
+      description: 'The saved API name.',
+    ),
+    'url': JsonString(
+      title: 'URL',
+      description: 'The saved API URL.',
+    ),
+    'method': JsonString(
+      title: 'Method',
+      description: 'The saved request method, when available.',
+    ),
+  },
+  required: ['path', 'id', 'name', 'url'],
+  additionalProperties: false,
+);
+
+const JsonObject _kCollectionApiSearchSchema = ToolOutputSchema(
+  title: 'Collection API Search Results',
+  description: 'Bounded saved collection APIs matching the query.',
+  properties: {
+    'items': JsonArray(
+      items: _kCollectionApiSearchResultSchema,
+    ),
+    'truncated': JsonBoolean(
+      title: 'Truncated',
+      description: 'Whether the result reached the result or request budget.',
+    ),
+  },
+  required: ['items', 'truncated'],
 );
 
 const JsonObject _kCollectionFolderIdentitySchema = ToolInputSchema(
